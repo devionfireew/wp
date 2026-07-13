@@ -2,19 +2,23 @@
 "use strict";
 
 /**
- * ╔══════════════════════════════════════════════════════════════════╗
- * ║           DEI ENGINE PREMIUM v2.0.0                              ║
- * ║  Secure View Once Decryption | Dynamic Pairing | Web Dashboard   ║
- * ╚══════════════════════════════════════════════════════════════════╝
+ * ╔══════════════════════════════════════════════════════════════════════════╗
+ * ║           DEI ENGINE PREMIUM v3.0.0 — AUTO PAIRING PROTOCOL             ║
+ * ║  Automatic Pairing Code → Session Save → View Once Decryption → Web UI  ║
+ * ╚══════════════════════════════════════════════════════════════════════════╝
  */
 
+/* ───────────────────────── IMPORTS ───────────────────────── */
 const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
   downloadContentFromMessage,
   delay,
-  jidNormalizedUser
+  jidNormalizedUser,
+  Browsers,
+  fetchLatestBaileysVersion,
+  makeCacheableSignalKeyStore
 } = require("@whiskeysockets/baileys");
 
 const fs = require("fs");
@@ -22,6 +26,7 @@ const path = require("path");
 const http = require("http");
 const readline = require("readline");
 const pino = require("pino");
+const chalk = require("chalk");
 
 /* ───────────────────────── CONFIG ───────────────────────── */
 const SESSION_DIR = path.join(process.cwd(), "sessions", "dei_session");
@@ -38,21 +43,49 @@ const logger = pino({ level: "silent" });
 
 /* ───────────────────────── STATE ───────────────────────── */
 let sock = null;
-let botState = "WAITING FOR AUTH"; // CONNECTED / LIVE | STOPPED / IDLE | WAITING FOR AUTH | CONNECTING...
+let botState = "WAITING FOR AUTH";
 let vaultTransfers = 0;
 let stopRequested = false;
 let httpServer = null;
 let eventClients = [];
 let processedMessages = new Set();
 const logs = [];
+let bootTime = Date.now();
+
+/* ───────────────────────── CHALK COLORS ───────────────────────── */
+const { green, red, yellow, cyan, magenta, blue, white, bold, bgGreen, bgRed, bgBlack, bgCyan } = chalk;
 
 /* ───────────────────────── UTILS ───────────────────────── */
+function banner() {
+  console.log(yellow(`
+    ╔══════════════════════════════════════════════════════════════════════╗
+    ║                                                                      ║
+    ║     ██████╗ ███████╗██╗     ███████╗███╗   ██╗ ██████╗ ██╗███╗   ██╗║
+    ║     ██╔══██╗██╔════╝██║     ██╔════╝████╗  ██║██╔════╝ ██║████╗  ██║║
+    ║     ██║  ██║█████╗  ██║     █████╗  ██╔██╗ ██║██║  ███╗██║██╔██╗ ██║║
+    ║     ██║  ██║██╔══╝  ██║     ██╔══╝  ██║╚██╗██║██║   ██║██║██║╚██╗██║║
+    ║     ██████╔╝███████╗███████╗███████╗██║ ╚████║╚██████╔╝██║██║ ╚████║║
+    ║     ╚═════╝ ╚══════╝╚══════╝╚══════╝╚═╝  ╚═══╝ ╚═════╝ ╚═╝╚═╝  ╚═══╝║
+    ║                                                                      ║
+    ║              ██████╗ ███████╗███╗   ███╗██╗██╗   ██╗███╗   ███╗      ║
+    ║              ██╔══██╗██╔════╝████╗ ████║██║██║   ██║████╗ ████║      ║
+    ║              ██████╔╝█████╗  ██╔████╔██║██║██║   ██║██╔████╔██║      ║
+    ║              ██╔══██╗██╔══╝  ██║╚██╔╝██║██║██║   ██║██║╚██╔╝██║      ║
+    ║              ██║  ██║███████╗██║ ╚═╝ ██║██║╚██████╔╝██║ ╚═╝ ██║      ║
+    ║              ╚═╝  ╚═╝╚══════╝╚═╝     ╚═╝╚═╝ ╚═════╝ ╚═╝     ╚═╝      ║
+    ║                                                                      ║
+    ║         🔐  WHATSAPP AUTO-PAIRING + VIEW ONCE DECRYPTION ENGINE     ║
+    ║                    DEVELOPED BY: DEVI                               ║
+    ╚══════════════════════════════════════════════════════════════════════╝
+  `));
+}
+
 function addLog(message) {
   const ts = new Date().toLocaleTimeString("en-US", { hour12: false });
   const entry = `[${ts}] ${message}`;
   logs.push(entry);
   if (logs.length > 200) logs.shift();
-  console.log(`[DEI] ${message}`);
+  console.log(cyan("[DEI]") + " " + white(message));
   broadcast({ log: entry, logs: logs.slice(-30), vaultTransfers, status: botState });
 }
 
@@ -83,7 +116,6 @@ async function handleMessages({ messages, type }) {
 
   for (const msg of messages) {
     try {
-      /* Deduplication */
       if (processedMessages.has(msg.key.id)) continue;
       processedMessages.add(msg.key.id);
       if (processedMessages.size > 2000) {
@@ -91,7 +123,6 @@ async function handleMessages({ messages, type }) {
         processedMessages.delete(it.next().value);
       }
 
-      /* Only process commands from owner */
       if (!msg.key.fromMe) continue;
 
       const text =
@@ -101,7 +132,6 @@ async function handleMessages({ messages, type }) {
 
       if (text.trim() !== ".vv") continue;
 
-      /* Must be a reply */
       const contextInfo = msg.message?.extendedTextMessage?.contextInfo;
       if (!contextInfo || !contextInfo.quotedMessage) {
         addLog("Trigger .vv ignored: not a reply to a message.");
@@ -109,8 +139,6 @@ async function handleMessages({ messages, type }) {
       }
 
       const quoted = contextInfo.quotedMessage;
-
-      /* Extract View Once wrapper */
       let viewOnce = null;
       if (quoted.viewOnceMessage) viewOnce = quoted.viewOnceMessage;
       else if (quoted.viewOnceMessageV2) viewOnce = quoted.viewOnceMessageV2;
@@ -209,11 +237,17 @@ async function startBot() {
   try {
     const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
 
+    const { version } = await fetchLatestBaileysVersion();
+
     sock = makeWASocket({
-      auth: state,
+      version,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, pino({ level: "fatal" })),
+      },
       printQRInTerminal: false,
       logger,
-      browser: ["DeiEngine Premium", "Chrome", "120.0.0"],
+      browser: Browsers.macOS("Chrome"),
       syncFullHistory: false,
       markOnlineOnConnect: true,
       keepAliveIntervalMs: 30000,
@@ -222,10 +256,8 @@ async function startBot() {
       emitOwnEvents: true
     });
 
-    /* Credential sync */
     sock.ev.on("creds.update", saveCreds);
 
-    /* Connection state machine */
     sock.ev.on("connection.update", async (update) => {
       const { connection, lastDisconnect } = update;
 
@@ -247,7 +279,6 @@ async function startBot() {
           botState = "WAITING FOR AUTH";
           sock = null;
           addLog("Session logged out. Authentication required.");
-          /* Optionally nuke session dir for clean slate */
           try {
             fs.rmSync(SESSION_DIR, { recursive: true, force: true });
             fs.mkdirSync(SESSION_DIR, { recursive: true });
@@ -261,7 +292,6 @@ async function startBot() {
       }
     });
 
-    /* Message pipeline */
     sock.ev.on("messages.upsert", handleMessages);
 
     return { success: true, message: "Bot socket bootstrap initiated" };
@@ -301,48 +331,89 @@ async function stopBot() {
   return { success: true, message: "Bot stopped gracefully" };
 }
 
-/* ───────────────────────── TERMINAL PAIRING ───────────────────────── */
-async function authenticateViaTerminal() {
+/* ───────────────────────── AUTO PAIRING ENGINE ───────────────────────── */
+async function autoPairingEngine() {
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout
   });
 
-  const phone = await new Promise((resolve) => {
-    rl.question(
-      "[DEI] Enter WhatsApp number with country code (e.g., 911234567890): ",
-      (ans) => resolve(ans.trim())
-    );
+  console.log(bgBlack(greenBright("\n[DEI] Enter WhatsApp number with country code (e.g., 923001234567): ")));
+
+  const phoneInput = await new Promise((resolve) => {
+    rl.question(green("Number: "), (ans) => resolve(ans.trim()));
   });
   rl.close();
 
-  const cleanPhone = phone.replace(/[^0-9]/g, "");
+  const cleanPhone = phoneInput.replace(/[^0-9]/g, "");
   if (!cleanPhone || cleanPhone.length < 10) {
-    console.log("[DEI] Invalid number format. Restart the engine and try again.");
+    console.log(bgBlack(redBright("\n[DEI] Invalid number format. Please restart and try again.\n")));
     process.exit(1);
   }
 
   botState = "CONNECTING...";
   broadcast({ status: botState, vaultTransfers });
+  addLog("Initializing auto-pairing protocol...");
 
   try {
     const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+    const { version } = await fetchLatestBaileysVersion();
 
     sock = makeWASocket({
-      auth: state,
+      version,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, pino({ level: "fatal" })),
+      },
       printQRInTerminal: false,
       logger,
-      browser: ["DeiEngine Premium", "Chrome", "120.0.0"]
+      browser: Browsers.macOS("Chrome"),
+      markOnlineOnConnect: true
     });
 
     sock.ev.on("creds.update", saveCreds);
 
     sock.ev.on("connection.update", async (update) => {
-      const { connection, lastDisconnect } = update;
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr && !sock.authState.creds.registered) {
+        /* ── GENERATE PAIRING CODE ── */
+        try {
+          await delay(2000);
+          const code = await sock.requestPairingCode(cleanPhone);
+          const formattedCode = code?.match(/.{1,4}/g)?.join("-") || code;
+
+          console.log("\n");
+          console.log(yellow("╔══════════════════════════════════════════════════════════════╗"));
+          console.log(yellow("║                                                              ║"));
+          console.log(yellow("║           🔐  DEI PREMIUM PAIRING CODE  🔐                    ║"));
+          console.log(yellow("║                                                              ║"));
+          console.log(yellow("╠══════════════════════════════════════════════════════════════╣"));
+          console.log(yellow("║                                                              ║"));
+          console.log(cyan(`║              ${formattedCode}                                ║`));
+          console.log(yellow("║                                                              ║"));
+          console.log(yellow("╠══════════════════════════════════════════════════════════════╣"));
+          console.log(yellow("║  STEP 1: Open WhatsApp on your phone                        ║"));
+          console.log(yellow("║  STEP 2: Go to Settings → Linked Devices                     ║"));
+          console.log(yellow("║  STEP 3: Tap 'Link a Device'                                  ║"));
+          console.log(yellow("║  STEP 4: Choose 'Link with phone number instead'              ║"));
+          console.log(yellow("║  STEP 5: Enter the code above                               ║"));
+          console.log(yellow("║                                                              ║"));
+          console.log(yellow("║  ⚡ Session will auto-save once linked!                      ║"));
+          console.log(yellow("╚══════════════════════════════════════════════════════════════╝"));
+          console.log("\n");
+
+          addLog(`Pairing code generated: ${formattedCode}`);
+          addLog("Waiting for device link confirmation...");
+        } catch (pairErr) {
+          addLog(`Pairing code generation failed: ${pairErr.message}`);
+        }
+      }
 
       if (connection === "open") {
         botState = "CONNECTED / LIVE";
-        addLog(`Authenticated & LIVE as ${sock.user?.id}`);
+        addLog(`✅ AUTHENTICATED & LIVE as ${sock.user?.id}`);
+        addLog("Session credentials saved to disk. Auto-reconnect enabled.");
         broadcast({ status: botState, vaultTransfers });
       } else if (connection === "close") {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
@@ -354,7 +425,7 @@ async function authenticateViaTerminal() {
           botState = "RECONNECTING...";
           addLog("Connection dropped. Reconnecting...");
           await delay(3000);
-          await authenticateViaTerminal();
+          await autoPairingEngine();
         }
         broadcast({ status: botState, vaultTransfers });
       }
@@ -362,24 +433,8 @@ async function authenticateViaTerminal() {
 
     sock.ev.on("messages.upsert", handleMessages);
 
-    /* Request pairing code */
-    await delay(1500);
-    const pairingCode = await sock.requestPairingCode(cleanPhone);
-
-    console.log("\n");
-    console.log("╔════════════════════════════════════════════════════╗");
-    console.log("║        DEI PREMIUM PAIRING CODE                    ║");
-    console.log("╠════════════════════════════════════════════════════╣");
-    console.log(`║                                                    ║`);
-    console.log(`║           ${pairingCode}                            ║`);
-    console.log(`║                                                    ║`);
-    console.log("║  Open WhatsApp → Settings → Linked Devices        ║");
-    console.log("║  → Link with phone number instead of QR           ║");
-    console.log("╚════════════════════════════════════════════════════╝");
-    console.log("\n");
-    addLog(`Pairing code generated: ${pairingCode}`);
   } catch (err) {
-    console.error("[DEI] Pairing initialization failed:", err.message);
+    console.error(red("[DEI] Pairing initialization failed:"), err.message);
     botState = "WAITING FOR AUTH";
     broadcast({ status: botState, vaultTransfers });
   }
@@ -391,7 +446,7 @@ const dashboardHtml = `<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>DEI ENGINE PREMIUM v2</title>
+<title>DEI ENGINE PREMIUM v3</title>
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{background:#030305;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;min-height:100vh;overflow-x:hidden}
@@ -431,7 +486,7 @@ header{text-align:center;margin-bottom:56px}
 .btn-stop:hover{box-shadow:0 14px 50px rgba(220,38,38,.45)}
 .btn:disabled{opacity:.4;cursor:not-allowed;transform:none!important}
 .terminal{background:rgba(0,0,0,.55);border:1px solid rgba(255,255,255,.08);border-radius:24px;padding:28px;font-family:'SF Mono','Consolas','Monaco',monospace;font-size:.82rem;line-height:1.8;color:#4ade80;height:340px;overflow-y:auto;position:relative;box-shadow:inset 0 2px 12px rgba(0,0,0,.4)}
-.terminal::before{content:'DEI ENGINE v2 TERMINAL — LIVE';position:absolute;top:14px;right:24px;font-size:.65rem;color:#475569;letter-spacing:.15em;font-weight:700}
+.terminal::before{content:'DEI ENGINE v3 TERMINAL — LIVE';position:absolute;top:14px;right:24px;font-size:.65rem;color:#475569;letter-spacing:.15em;font-weight:700}
 .terminal-line{opacity:0;animation:fadeIn .4s forwards;margin-bottom:2px}
 @keyframes fadeIn{to{opacity:1}}
 .terminal::-webkit-scrollbar{width:6px}
@@ -450,7 +505,7 @@ header{text-align:center;margin-bottom:56px}
 <div class="container">
 <header>
 <div class="logo">DEI ENGINE PREMIUM</div>
-<div class="subtitle">v2.0.0 — Secure View Once Decryption Protocol</div>
+<div class="subtitle">v3.0.0 — Auto-Pairing + Secure View Once Decryption Protocol</div>
 <div class="version-pill">Node.js Backend + WhatsApp Automation Framework</div>
 </header>
 <div class="grid">
@@ -479,12 +534,12 @@ header{text-align:center;margin-bottom:56px}
 <div class="glass-card">
 <div class="card-header"><div class="card-title">Live Terminal Stream</div></div>
 <div class="terminal" id="terminal">
-<div class="terminal-line">> DEI Engine Premium v2 boot sequence initialized...</div>
-<div class="terminal-line">> Glassmorphism dashboard active on port ${PORT}</div>
-<div class="terminal-line">> Awaiting system telemetry...</div>
+<div class="terminal-line">> DEI Engine Premium v3 boot sequence initialized...</div>
+<div class="terminal-line">> Auto-pairing protocol loaded.</div>
+<div class="terminal-line">> Awaiting operator commands...</div>
 </div>
 </div>
-<div class="footer">DEI ENGINE PREMIUM v2 — Secure WhatsApp Automation Framework &copy; 2026</div>
+<div class="footer">DEI ENGINE PREMIUM v3 — Auto-Pairing WhatsApp Automation &copy; 2026</div>
 </div>
 <script>
 const terminal=document.getElementById('terminal');
@@ -529,7 +584,7 @@ function startHttpServer() {
         JSON.stringify({
           status: botState,
           vaultTransfers,
-          uptime: formatUptime(Math.floor(process.uptime()))
+          uptime: formatUptime(Math.floor((Date.now() - bootTime) / 1000))
         })
       );
     } else if (req.url === "/api/start" && req.method === "POST") {
@@ -571,19 +626,14 @@ function startHttpServer() {
   });
 
   httpServer.listen(PORT, () => {
-    console.log(`[DEI] Dashboard live at http://localhost:${PORT}`);
+    console.log(cyan(`[DEI] Dashboard live at http://localhost:${PORT}`));
     addLog(`HTTP dashboard server bound to port ${PORT}`);
   });
 }
 
 /* ───────────────────────── MAIN ENTRY ───────────────────────── */
 async function main() {
-  console.log("\n");
-  console.log("╔══════════════════════════════════════════════════════╗");
-  console.log("║           DEI ENGINE PREMIUM v2.0.0                  ║");
-  console.log("║  View Once Decryption | Pairing Auth | Web Control   ║");
-  console.log("╚══════════════════════════════════════════════════════╝");
-  console.log("\n");
+  banner();
 
   /* Boot HTTP server immediately */
   startHttpServer();
@@ -593,15 +643,17 @@ async function main() {
   const hasSession = fs.existsSync(credsPath);
 
   if (hasSession) {
+    console.log(green("\n[DEI] ✅ Previous session detected. Auto-restoring connection...\n"));
     addLog("Previous session detected. Auto-restoring connection...");
     await startBot();
   } else {
+    console.log(yellow("\n[DEI] ⚠ No session credentials found. Terminal authentication required.\n"));
     addLog("No session credentials found. Terminal authentication required.");
-    await authenticateViaTerminal();
+    await autoPairingEngine();
   }
 }
 
 main().catch((err) => {
-  console.error("[DEI] Fatal initialization error:", err);
+  console.error(red("[DEI] Fatal initialization error:"), err);
   process.exit(1);
 });

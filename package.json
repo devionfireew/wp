@@ -1,7 +1,7 @@
 {
-  "name": "dei-engine-premium-v2",
-  "version": "2.0.0",
-  "description": "Devi Engine Premium v2 — Secure WhatsApp View Once Decryption, Dynamic Pairing & Web Dashboard",
+  "name": "dei-engine-premium-v3",
+  "version": "3.0.0",
+  "description": "Devi Engine Premium v3 — Auto-Pairing WhatsApp View Once Decryption, Dynamic Pairing & Web Dashboard",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
@@ -13,7 +13,8 @@
     "view-once",
     "automation",
     "decryption",
-    "bot"
+    "bot",
+    "pairing-code"
   ],
   "author": "Devi Engine",
   "license": "MIT",
@@ -22,6 +23,7 @@
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.6.0",
+    "chalk": "^4.1.2",
     "pino": "^8.17.0"
   }
 }
